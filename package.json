@@ -1,6 +1,6 @@
 {
   "name": "ffmpeg-fluent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run ffmpeg from Node with progress as an async iterator. Typed, promise-based, zero dependencies, with a drop-in compat entry for fluent-ffmpeg code.",
   "license": "MIT",
   "type": "module",

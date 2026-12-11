@@ -1,7 +1,7 @@
 import { spawn as spawnChild, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable, Writable, finished } from 'node:stream';
 import { resolveFfmpegPath } from './config.js';
 import {
@@ -171,6 +171,24 @@ export function killChild(child: ChildProcess, signal: NodeJS.Signals): void {
     spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   }
   child.kill(signal);
+}
+
+/**
+ * Windows only. A launcher such as Chocolatey's shim can start the real ffmpeg.exe just after
+ * `taskkill /T` read its tree (a stop that lands right after spawn). That ffmpeg outlives the
+ * launcher with the output pipes open, so `close` never fires. Windows keeps the dead parent's
+ * PID on its children, so find them by it and end them. Matching the executable name as well
+ * keeps a reused PID from taking an unrelated process's children with it.
+ */
+function killOrphans(parentPid: number, binary: string): void {
+  const name = `${basename(binary).replace(/\.exe$/i, '')}.exe`.replace(/'/g, "''");
+  const script =
+    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid} AND Name='${name}'" | ` +
+    `ForEach-Object { taskkill /pid $_.ProcessId /T /F }`;
+  spawnChild('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    stdio: 'ignore',
+    windowsHide: true,
+  }).on('error', () => {});
 }
 const REGISTRY_KEY = Symbol.for('ffmpeg-fluent.children.v1');
 
@@ -663,8 +681,13 @@ export class FfmpegProcess implements AsyncIterable<Progress> {
       stopReason ??= reason;
       stopCause ??= cause;
       killChild(child, signal);
-      if (signal !== 'SIGKILL' && !killTimer) {
-        killTimer = setTimeout(() => killChild(child, 'SIGKILL'), options.killGraceMs ?? 2000);
+      // The timer is cleared once `close` fires. On Windows it also runs after a SIGKILL, to
+      // sweep up an ffmpeg a launcher started too late for taskkill to see (see killOrphans).
+      if (!killTimer && (signal !== 'SIGKILL' || process.platform === 'win32')) {
+        killTimer = setTimeout(() => {
+          killChild(child, 'SIGKILL');
+          if (process.platform === 'win32' && child.pid !== undefined) killOrphans(child.pid, binary);
+        }, options.killGraceMs ?? 2000);
         killTimer.unref();
       }
     };

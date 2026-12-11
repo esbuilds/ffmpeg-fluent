@@ -85,10 +85,14 @@ describe('no orphaned ffmpeg processes', () => {
   });
 
   it('abort before start: rejects and leaves nothing running', async () => {
-    const { command, marker } = endless();
-    await expect(command.run({ signal: AbortSignal.abort() })).rejects.toBeInstanceOf(FfmpegAbortError);
-    expect(pidsWith(marker)).toEqual([]);
-  });
+    // Windows: a stop this early can land before Chocolatey's shim starts the real ffmpeg.exe,
+    // which then outlived taskkill and hung the run (CI run 48842483179). Try it a few times there.
+    for (let i = 0; i < (isWindows ? 5 : 1); i++) {
+      const { command, marker } = endless();
+      await expect(command.run({ signal: AbortSignal.abort() })).rejects.toBeInstanceOf(FfmpegAbortError);
+      expect(await waitFor(() => pidsWith(marker).length === 0, 10_000)).toBe(true);
+    }
+  }, 60_000);
 
   it('timeout: the child is gone when the promise rejects', async () => {
     const proc = endless().command.spawn({ timeout: 300 });
