@@ -1,0 +1,151 @@
+# ffmpeg-fluent
+
+> Typed, promise-based builder and runner for the ffmpeg and ffprobe binaries in Node.js (>= 20). Zero runtime dependencies, ESM and CommonJS. Replaces the deprecated fluent-ffmpeg. The system must have ffmpeg and ffprobe installed.
+
+Two entry points:
+- `ffmpeg-fluent`: the promise API. Use this for new code.
+- `ffmpeg-fluent/compat`: default export with the fluent-ffmpeg 2.x API (event emitter, callbacks, all aliases). Use it only to keep old code running.
+
+## Core API
+
+```ts
+import { ffmpeg, ffprobe, parseFrameRate, setFfmpegPath, setFfprobePath,
+  FfmpegError, FfmpegExitError, FfmpegNotFoundError, FfmpegAbortError,
+  FfmpegTimeoutError, FfmpegUsageError } from 'ffmpeg-fluent';
+
+const result = await ffmpeg('in.mp4').videoCodec('libx264').size('1280x?').output('out.mp4').run();
+for await (const p of ffmpeg('in.mp4').output('out.webm').progress()) console.log(p.percent);
+const info = await ffprobe('in.mp4');
+```
+
+Rules:
+- Nothing runs until `run()`, `progress()`, `buffer()` or `spawn()`. Always await or iterate one of them.
+- `run()` returns a Promise. There are no `.on('end')` events in the core.
+- Input methods apply to the last `input()`. Output methods apply to the last `output()`, or to the first output if called before it.
+- Times are seconds (number) or "HH:MM:SS.xx" strings. `timeout` is milliseconds.
+- `-y` (overwrite) is on by default. `overwrite(false)` switches to `-n`.
+- Inspect a command without running it: `command.args()` (string[]) or `String(command)`.
+- ffmpeg is spawned without a shell. Pass file names as they are; do not quote or escape them.
+- ffmpeg does not create output directories. Create them first with `fs.mkdir(dir, { recursive: true })`.
+
+### Builder methods (all chainable)
+
+Inputs: `input(pathOrUrl | Readable | Buffer)`, `inputFormat(f)`, `inputFps(n)`, `seekInput(t)`, `loop(duration?)`, `native()`, `inputOptions(...opts)`.
+
+Outputs: `output(pathOrUrl | Writable, { end? })`, `format(f)`, `videoCodec(c)`, `audioCodec(c)`, `videoBitrate(b)`, `audioBitrate(b)`, `fps(n)`, `frames(n)`, `size(s)`, `autopad(color?)`, `aspect(r)`, `audioChannels(n)`, `audioFrequency(hz)`, `audioQuality(q)`, `noAudio()`, `noVideo()`, `seek(t)`, `duration(t)`, `videoFilters(...f)`, `audioFilters(...f)`, `map(spec)`, `outputOptions(...opts)`.
+
+Global: `complexFilter(spec, map?)`, `globalOptions(...opts)`, `overwrite(bool)`, `clone()`.
+
+Details:
+- `size`: `'1280x720'` exact, `'1280x?'` or `'?x720'` keeps aspect with even dimensions, `'50%'` scales.
+- Bitrates: a bare number is kbit/s (`128` gives `128k`); `'2M'` passes through.
+- Raw options: `'-crf 23'`, `['-crf', '23']` and `('-crf', 23)` are equivalent. Anything ffmpeg supports can go through `inputOptions` / `outputOptions` / `globalOptions`.
+- Filters: a string (`'scale=640:-2'`) or `{ filter, options?, inputs?, outputs? }` where options is a string, array (positional) or object (named).
+- `complexFilter([...])`: items are joined with `;`. A nested array is one chain joined with `,`. The second argument adds `-map [label]` to the current output.
+- `map('0:a')` maps a stream; `map('out')` maps the filtergraph label `[out]`.
+
+### Running
+
+- `run(options?)`: `Promise<{ args, command, stderr, stdout, exitCode: 0, elapsedMs, progress? }>`.
+- `progress(options?)`: `AsyncGenerator<Progress>`. Ends when ffmpeg exits, throws if it failed. Breaking out of the loop kills ffmpeg.
+- `buffer(options?)`: `Promise<Buffer>` of ffmpeg's stdout. Do not call `output()`; do call `format()`.
+- `spawn(options?)`: `{ done: Promise<RunResult>, kill(signal?), child, args, command }`, async-iterable for progress.
+- Options: `{ signal?: AbortSignal, timeout?: ms, onProgress?, onStderr?, totalDuration?: seconds, cwd?, env?, ffmpegPath?, killGraceMs?, maxStderrLines? }`.
+- `Progress`: `{ time: seconds, timemark: string, frames?, fps?, size?: bytes, bitrate?: kbit/s, speed?, percent?: 0-100 }`. `percent` is undefined when the total duration is unknown (live or lavfi sources); pass `totalDuration` or call `.duration()` to fix that. Always write `p.percent ?? 0` or `p.percent?.toFixed(1)`. The last update of a successful run has `percent` 100.
+- Cleanup is automatic: abort, timeout, `break`/`throw` in a progress loop, a throwing `onProgress`, a closed output stream, and the Node process exiting all kill ffmpeg. You do not need your own `process.on('exit')` handler.
+
+### Streams and buffers
+
+- A `Readable` input is piped to stdin. Only one per command. ffmpeg cannot seek in it, so ordinary MP4 will not work; MPEG-TS, Matroska, WAV, MP3 will.
+- A `Buffer` input is written to a temp file and deleted after the run. Works with any container.
+- A `Writable` output receives stdout. Only one per command. `format()` is required. For MP4 add `.outputOptions('-movflags frag_keyframe+empty_moov')`, or use `'matroska'`, `'mpegts'`, `'webm'`.
+- One frame as a PNG buffer: `await ffmpeg(src).seekInput(1).frames(1).videoCodec('png').format('image2pipe').buffer()`.
+- Audio to an MP3 buffer: `await ffmpeg(src).noVideo().audioCodec('libmp3lame').format('mp3').buffer()`.
+
+### Errors
+
+All extend `FfmpegError` and carry `code`, `binary`, `args`, `stderr` (tail of the log) and an optional `hint` (what to try next). `message` already includes the reason, the hint and the last few stderr lines, so logging `err.message` is enough.
+
+- `FfmpegNotFoundError`, code `BINARY_NOT_FOUND`, plus `path`. ffmpeg is missing or not executable, or `cwd` does not exist.
+- `FfmpegExitError`, code `EXIT`, plus `exitCode`, `signal`. First line of `message`: `ffmpeg exited with code 8: Unknown encoder 'libfoo'`.
+- `FfmpegAbortError`, code `ABORTED`.
+- `FfmpegTimeoutError`, code `TIMEOUT`, plus `timeout`.
+- `FfmpegUsageError`, code `USAGE`. Builder misuse, for example no output, or a stream output without `format()`.
+- `FfmpegError` with code `OUTPUT_EXISTS` (only with `overwrite(false)`) or `PROBE_PARSE`.
+
+```ts
+try {
+  await ffmpeg(input).output(out).run({ timeout: 60_000 });
+} catch (err) {
+  if (err instanceof FfmpegExitError) console.error(err.exitCode, err.stderr);
+  else throw err;
+}
+```
+
+### ffprobe
+
+`ffprobe(pathOrUrl | Readable | Buffer, { args?, signal?, timeout?, ffprobePath?, cwd?, env? })` returns `Promise<{ format, streams, chapters }>`.
+
+- `format`: `filename`, `format_name`, `duration` (seconds, number), `size` (bytes), `bit_rate`, `nb_streams`, `tags`.
+- Find streams by type, not by position: `info.streams.find((s) => s.codec_type === 'video')`.
+- `streams[i]`: `index`, `codec_type` ('video' | 'audio' | 'subtitle' | 'data' | 'attachment'), `codec_name`, `width`, `height`, `pix_fmt`, `r_frame_rate` and `avg_frame_rate` (strings like "30000/1001"; use `parseFrameRate()`), `sample_rate`, `channels`, `duration`, `bit_rate`, `nb_frames`, `tags`, `disposition`.
+- Numeric fields are numbers. A value ffprobe reports as N/A is `undefined`, so check before using it.
+- Extra arguments go in `args`, for example `{ args: ['-count_frames'] }` or `{ args: ['-f', 'lavfi'] }`.
+- A `Readable` or `Buffer` goes through stdin; an MP4 with its index at the end may not probe that way, so prefer a path.
+
+### Binary location
+
+Order: `ffmpegPath` / `ffprobePath` option, `setFfmpegPath()` / `setFfprobePath()`, `FFMPEG_PATH` / `FFPROBE_PATH`, then PATH. With ffmpeg-static: `setFfmpegPath(require('ffmpeg-static'))`.
+
+## Migrating fluent-ffmpeg code
+
+Fast path: change the import and nothing else.
+
+```ts
+import ffmpeg from 'ffmpeg-fluent/compat';      // was 'fluent-ffmpeg'
+const ffmpeg = require('ffmpeg-fluent/compat'); // CommonJS
+```
+
+Remove `fluent-ffmpeg` and `@types/fluent-ffmpeg` from package.json. `ffmpeg.ffprobe`, `ffmpeg.setFfmpegPath`, `ffmpeg.setFfprobePath`, and the types `ffmpeg.FfmpegCommand` and `ffmpeg.FfprobeData` exist on the compat export.
+
+Rewriting to the core API:
+
+| fluent-ffmpeg | ffmpeg-fluent core |
+| --- | --- |
+| `ffmpeg(x)...on('end', ok).on('error', fail).save(file)` | `await ffmpeg(x)...output(file).run()` |
+| `.on('progress', p => p.percent)` | `for await (const p of cmd.progress())` or `run({ onProgress })` |
+| `p.currentFps`, `p.currentKbps`, `p.targetSize` (kB) | `p.fps`, `p.bitrate`, `p.size` (bytes) |
+| `.on('stderr', fn)` | `run({ onStderr: fn })` |
+| `.on('start', fn)` | `cmd.spawn().command` or `String(cmd)` |
+| `.pipe(res)` | `await cmd.format(f).output(res).run()` |
+| `.pipe()` returning a stream | pass your own `PassThrough` to `output()`, or use `await cmd.buffer()` |
+| `.kill()` | `AbortController` + `run({ signal })` |
+| `ffmpeg.ffprobe(file, (err, data) => ...)` | `const data = await ffprobe(file)` |
+| `ffmpeg({ timeout: 30 })` (seconds) | `run({ timeout: 30_000 })` |
+| `.inputFPS(n)` | `.inputFps(n)` |
+| `.addOption(s)`, `.addOutputOption(s)`, `.withOption(s)` | `.outputOptions(...)` |
+| `.addInput(x)`, `.mergeAdd(x)` | `.input(x)` |
+| `.toFormat(f)`, `.withOutputFormat(f)` | `.format(f)` |
+| `.withVideoCodec`, `.withAudioCodec`, `.withSize`, `.withFps`, other `with*` | drop the `with` prefix |
+| `.setStartTime(t)` | `.seekInput(t)` |
+| `.setDuration(t)`, `.withDuration(t)` | `.duration(t)` |
+| `.takeFrames(n)` | `.frames(n)` |
+| `.videoBitrate(b, true)` | `.videoBitrate(b).outputOptions('-minrate', b, '-maxrate', b, '-bufsize', b)` |
+| `.screenshots({ timestamps: [t], filename, folder })` | `await ffmpeg(x).seekInput(t).frames(1).output(path).run()` per timestamp |
+| `.mergeToFile(out)` | `.complexFilter({ filter: 'concat', options: { n, v: 1, a: 1 } }).output(out).run()` |
+| `getAvailableFormats/Codecs/Encoders/Filters` | compat only; in the core just run and catch `FfmpegExitError` (its `hint` says what to list) |
+| `.aspect('16:9')` with `.size('640x?')` | compute the size yourself: `.size('640x360')` (core `aspect()` adds `-aspect` instead) |
+| `.preset('divx')` and other named presets | compat only; in the core, chain the options directly |
+| `command.ffmpegProc` | `command.spawn().child` |
+| `command._getArguments()` | `command.args()` |
+
+Behavior differences from fluent-ffmpeg in the compat entry:
+- No capability pre-check, so "Input format lavfi is not available" style errors are gone; ffmpeg reports real problems itself. `-strict experimental` is off in compat. Experimental encoders (`vorbis`, `opus`) need `.outputOptions('-strict', 'experimental')` added by hand, or use `libvorbis` / `libopus`.
+- `map('0:a')` is passed through, not wrapped in brackets.
+- ffprobe values reported as N/A are `undefined`, not the string 'N/A'.
+- `error` for a timeout or kill fires after ffmpeg has exited.
+- `screenshots()` runs ffmpeg once per screenshot.
+- `flvmeta()` is accepted and does nothing.
+- Everything else, including named presets, `keepDAR()`, `renice()`, `getAvailable*`, `ffmpegProc`, `_getArguments()` and the argument order, behaves as in fluent-ffmpeg 2.1.3.
+
+Full table of every method and alias: MIGRATION.md.

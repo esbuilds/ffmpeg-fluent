@@ -1,0 +1,40 @@
+# Publishes to npm when a tag like v0.1.1 is pushed. Uses npm trusted publishing (OIDC), so no
+# npm token is stored anywhere, and npm attaches provenance on its own.
+#
+# One-time setup, after the first manual publish (npm only accepts a trusted publisher for a
+# package that exists): on npmjs.com, package settings > Trusted publishing, add GitHub Actions
+# with this repository, workflow file `release.yml` and environment `npm`. Then set publishing
+# access to "Require two-factor authentication and disallow tokens". In GitHub, add a required
+# reviewer to the `npm` environment so every publish waits for the owner's approval.
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Pinned to commits, not tags: this job can publish.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - name: Tag matches package.json version
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: bash scripts/smoke-pack.sh
+      - run: npm publish

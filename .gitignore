@@ -1,0 +1,18 @@
+node_modules
+dist
+coverage
+*.tgz
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# Test and scratch output. Tests generate their media with ffmpeg at run time; nothing is committed.
+test-output/
+*.mp4
+*.webm
+*.mkv
+*.mov
+*.wav
+*.mp3
+*.ts.bak
